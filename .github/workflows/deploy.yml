@@ -16,7 +16,7 @@ concurrency:
 jobs:
   deploy:
     name: Deploy to AWS EC2
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
@@ -36,16 +36,7 @@ jobs:
       - name: Validate required secrets and configuration
         env:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
-          SERVER_USER: ${{ secrets.SERVER_USER }}
-          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
-          SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
         run: |
-          for name in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_KNOWN_HOSTS; do
-            if [ -z "${!name:-}" ]; then
-              echo "ERROR: Required GitHub Secret '${name}' is not set." >&2
-              exit 1
-            fi
-          done
           if [ -z "${DEPLOY_DIR:-}" ]; then
             echo "ERROR: Set repository secret SERVER_DEPLOY_PATH (or variable DEPLOY_PATH) to the EC2 repository path." >&2
             exit 1
@@ -55,60 +46,40 @@ jobs:
             exit 1
           fi
           if [ -z "${SMOKE_TEST_URL:-}" ]; then
+            if [ -z "${SERVER_HOST:-}" ]; then
+              echo "ERROR: Set repository variable SMOKE_TEST_URL (or secret SERVER_HOST) for smoke tests." >&2
+              exit 1
+            fi
             echo "SMOKE_TEST_URL=http://${SERVER_HOST}" >> "${GITHUB_ENV}"
             echo "NOTE: SMOKE_TEST_URL variable not set; defaulting to HTTP. Configure HTTPS/TLS once a domain is attached."
           fi
 
-      - name: Configure SSH with pinned host key
-        env:
-          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
-          SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
+      - name: Validate deployment directory and Docker tooling
         run: |
-          install -m 700 -d "${HOME}/.ssh"
-          printf '%s\n' "${SERVER_SSH_KEY}" > "${HOME}/.ssh/deploy_key"
-          chmod 600 "${HOME}/.ssh/deploy_key"
-          printf '%s\n' "${SERVER_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
-          chmod 644 "${HOME}/.ssh/known_hosts"
-
-      - name: Validate SSH connectivity and deployment directory
-        env:
-          SERVER_HOST: ${{ secrets.SERVER_HOST }}
-          SERVER_USER: ${{ secrets.SERVER_USER }}
-        run: |
-          ssh \
-            -i "${HOME}/.ssh/deploy_key" \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="${HOME}/.ssh/known_hosts" \
-            -o IdentitiesOnly=yes \
-            -o BatchMode=yes \
-            -o ConnectTimeout=15 \
-            "${SERVER_USER}@${SERVER_HOST}" \
-            "DEPLOY_DIR='${DEPLOY_DIR}' bash -s" <<'EOF'
           set -euo pipefail
-          test -d "${DEPLOY_DIR}/.git"
-          test -f "${DEPLOY_DIR}/docker-compose.yml"
-          test -f "${DEPLOY_DIR}/.env"
+          if [ ! -d "${DEPLOY_DIR}/.git" ]; then
+            echo "ERROR: ${DEPLOY_DIR}/.git not found. Verify SERVER_DEPLOY_PATH / DEPLOY_PATH points to the cloned Git repository on EC2." >&2
+            exit 1
+          fi
+          if [ ! -f "${DEPLOY_DIR}/docker-compose.yml" ]; then
+            echo "ERROR: ${DEPLOY_DIR}/docker-compose.yml not found." >&2
+            exit 1
+          fi
+          if [ ! -f "${DEPLOY_DIR}/.env" ]; then
+            echo "ERROR: ${DEPLOY_DIR}/.env not found. Create it on EC2 before deploying." >&2
+            exit 1
+          fi
           docker --version
           docker compose version
-          echo "SSH connectivity and deployment directory verified."
-          EOF
+          echo "Deployment directory and Docker tooling verified."
 
       - name: Deploy Docker Compose stack (with automatic rollback)
         id: deploy
         env:
-          SERVER_HOST: ${{ secrets.SERVER_HOST }}
-          SERVER_USER: ${{ secrets.SERVER_USER }}
+          TARGET_SHA: ${{ env.APPROVED_SHA }}
         run: |
-          ssh \
-            -i "${HOME}/.ssh/deploy_key" \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="${HOME}/.ssh/known_hosts" \
-            -o IdentitiesOnly=yes \
-            -o BatchMode=yes \
-            -o ConnectTimeout=15 \
-            "${SERVER_USER}@${SERVER_HOST}" \
-            "DEPLOY_DIR='${DEPLOY_DIR}' TARGET_SHA='${APPROVED_SHA}' SMOKE_TEST_URL='${SMOKE_TEST_URL}' bash -s" \
-            < scripts/deploy.sh
+          set -euo pipefail
+          bash scripts/deploy.sh
 
       - name: Write deployment report
         if: always()
@@ -123,7 +94,3 @@ jobs:
               echo "- **TLS Notice:** Smoke tests ran over plain HTTP. Configure HTTPS/TLS on Nginx with a domain before real production traffic."
             fi
           } >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Remove temporary SSH credentials
-        if: always()
-        run: rm -f "${HOME}/.ssh/deploy_key" "${HOME}/.ssh/known_hosts"
