@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks-and-tests:
+    name: Django checks & tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: ci_caller_db
+          POSTGRES_USER: ci_caller_user
+          POSTGRES_PASSWORD: ci_only_postgres_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci_caller_user -d ci_caller_db"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping | grep -q PONG"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DJANGO_DEBUG: "False"
+      DJANGO_SECRET_KEY: "ci-only-not-a-production-secret-key-0123456789abcdef"
+      DJANGO_ALLOWED_HOSTS: "localhost,127.0.0.1,testserver"
+      SECURE_SSL_REDIRECT: "False"
+      DATABASE_NAME: ci_caller_db
+      DATABASE_USER: ci_caller_user
+      DATABASE_PASSWORD: ci_only_postgres_password
+      DATABASE_HOST: 127.0.0.1
+      DATABASE_PORT: "5432"
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ""
+      REDIS_DB: "0"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Note on lint / format / type checks
+        run: |
+          echo "No linter, formatter, or type-checker config (ruff/flake8/black/mypy) is configured in this repository."
+          echo "Running Django system checks, migration drift check, and test suite."
+
+      - name: Run Django system checks
+        run: python manage.py check
+
+      - name: Check for missing migrations
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Run automated test suite
+        run: python manage.py test
+
+  docker-validate:
+    name: Docker image & Compose validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate deployment and smoke-test scripts
+        run: |
+          bash -n scripts/deploy.sh
+          python3 -m py_compile scripts/smoke_test.py
+
+      - name: Validate Docker Compose configuration and required services
+        run: |
+          trap 'rm -f .env /tmp/compose.json' EXIT
+          cp .env.example .env
+          docker compose \
+            --env-file .env.example \
+            --profile nginx \
+            config --format json > /tmp/compose.json
+          python3 - <<'EOF'
+          import json
+          with open("/tmp/compose.json", "r", encoding="utf-8") as f:
+              cfg = json.load(f)
+          services = cfg.get("services", {})
+          required = {"db", "redis", "backend", "nginx"}
+          missing = required - set(services)
+          assert not missing, f"Missing required services: {sorted(missing)}"
+          for internal in ("db", "redis"):
+              assert not services[internal].get("ports"), f"{internal} must not publish host ports"
+          backend_ports = services["backend"].get("ports", [])
+          for p in backend_ports:
+              assert p.get("host_ip") == "127.0.0.1", f"backend port must bind only to 127.0.0.1: {p}"
+          print("Compose validation passed:", sorted(services))
+          EOF
+
+      - name: Build backend Docker image
+        run: docker build -t caller-backend:ci -f Dockerfile .
+
+      - name: Verify image runs non-root and excludes secrets
+        run: |
+          USER_VAL="$(docker image inspect caller-backend:ci --format '{{.Config.User}}')"
+          echo "Image runtime user: ${USER_VAL}"
+          test "${USER_VAL}" = "appuser"
+          docker run --rm --entrypoint sh caller-backend:ci -c '
+            test ! -e /app/.env
+            test ! -e /app/db.sqlite3
+            echo "Verified .env and db.sqlite3 are excluded from image."
+          '

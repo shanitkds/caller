@@ -1,0 +1,12 @@
+Django==6.1.4
+djangorestframework==3.18.3
+djangorestframework-simplejwt==5.5.1
+psycopg[binary]==3.3.10
+phonenumbers==9.0.46
+django-environ==0.14.0
+django-cors-headers==4.9.0
+drf-spectacular==0.30.0
+channels==4.3.2
+channels-redis==4.3.0
+daphne==4.2.3
+gunicorn==27.0.1
