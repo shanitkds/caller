@@ -10,7 +10,12 @@ from calls.models import CallHistory, CallOutcome, CallResult, CallStatus, CallT
 from core.utils import PhoneField, local_today
 from core.views import StrictFieldsMixin
 from leads.models import Lead, Pipeline
-from leads.serializers import LeadDetailSerializer, LeadMatchSerializer
+from leads.serializers import (
+    LeadDetailSerializer,
+    LeadMatchSerializer,
+    LeadOtherDetailInputSerializer,
+    validate_unique_other_details,
+)
 from leads.services import EXISTING_USER, MULTIPLE_MATCHES
 
 
@@ -120,6 +125,10 @@ class NewLeadSerializer(serializers.Serializer):
         queryset=Pipeline.objects.all(), required=False, help_text="Pipeline id. Defaults to the default pipeline."
     )
     confirm_shared_phone = serializers.BooleanField(default=False)
+    other_details = LeadOtherDetailInputSerializer(many=True, required=False, default=list)
+
+    def validate_other_details(self, value):
+        return validate_unique_other_details(value)
 
 
 class LeadUpdateInCallSerializer(StrictFieldsMixin, serializers.Serializer):
@@ -133,7 +142,11 @@ class LeadUpdateInCallSerializer(StrictFieldsMixin, serializers.Serializer):
     address = serializers.CharField(required=False, allow_blank=True)
     location = serializers.CharField(max_length=120, required=False, allow_blank=True)
     pipeline = serializers.PrimaryKeyRelatedField(queryset=Pipeline.objects.all(), required=False)
+    other_details = LeadOtherDetailInputSerializer(many=True, required=False)
     updated_at = serializers.DateTimeField()
+
+    def validate_other_details(self, value):
+        return validate_unique_other_details(value)
 
     def to_internal_value(self, data):
         # StrictFieldsMixin only sees the top level, so check this nested object here.

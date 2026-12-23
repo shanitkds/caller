@@ -4,7 +4,7 @@ import re
 
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Exists, IntegerField, OuterRef, Q, Subquery, Value
+from django.db.models import Count, Exists, IntegerField, OuterRef, Q, Subquery, Value, prefetch_related_objects
 from django.db.models.functions import Coalesce
 from rest_framework.exceptions import NotFound
 
@@ -170,11 +170,19 @@ def caller_details_lookup(call):
     `lead_services.find_customer_by_phone`.
     """
     if call.lead_id:
-        lead = lead_services.with_summary(Lead.objects.select_related("pipeline").filter(pk=call.lead_id)).first()
+        lead = (
+            lead_services.with_other_details(
+                lead_services.with_summary(Lead.objects.select_related("pipeline").filter(pk=call.lead_id))
+            )
+            .first()
+        )
         if lead is not None:
             return {"status": lead_services.EXISTING_USER, "phone": lead.normalized_phone, "leads": [lead]}
     normalized = try_normalize_phone_number(call.phone_number) if call.phone_number else None
-    return lead_services.find_customer_by_phone(normalized)
+    lookup = lead_services.find_customer_by_phone(normalized)
+    if lookup["status"] == lead_services.EXISTING_USER:
+        prefetch_related_objects(lookup["leads"], "other_details")
+    return lookup
 
 
 def start_call(user, unique_call_id, phone_number, call_started_at, call_type=CallType.INCOMING):

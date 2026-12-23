@@ -3,7 +3,7 @@
 from django.urls import reverse
 
 from core.testing import PHONE, BaseAPITestCase, make_admin, make_call, make_lead, make_staff, pipeline
-from leads.models import Lead, Pipeline
+from leads.models import Lead, LeadOtherDetail, Pipeline
 
 
 class LeadApiTests(BaseAPITestCase):
@@ -217,3 +217,129 @@ class PipelineApiTests(BaseAPITestCase):
 
         body = {"name": "C", "phone": "9000000007", "pipeline": 999999}
         self.assertError(self.client.post(reverse("lead-list"), body, format="json"), 400, "VALIDATION_ERROR")
+
+
+class LeadOtherDetailApiTests(BaseAPITestCase):
+    def setUp(self):
+        super().setUp()
+        self.admin = make_admin()
+        self.staff = make_staff()
+        self.auth(self.staff)
+
+    def test_create_with_other_details_and_list_stays_light(self):
+        response = self.client.post(
+            reverse("lead-list"),
+            {
+                "name": "Mohammed",
+                "phone": "98765 43210",
+                "other_details": [
+                    {"key": "  Father   Name ", "value": " Abdul Rahman "},
+                    {"key": "Mother Name", "value": "Fathima"},
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        body = response.json()
+        self.assertEqual(
+            [(d["key"], d["value"]) for d in body["other_details"]],
+            [("Father Name", "Abdul Rahman"), ("Mother Name", "Fathima")],
+        )
+
+        listed = self.client.get(reverse("lead-list")).json()["results"][0]
+        self.assertNotIn("other_details", listed)
+
+        detail = self.client.get(reverse("lead-detail", args=[body["id"]])).json()
+        self.assertEqual(len(detail["other_details"]), 2)
+
+    def test_create_rejects_duplicate_or_blank_other_details(self):
+        dup = self.client.post(
+            reverse("lead-list"),
+            {
+                "name": "A",
+                "phone": "9000000010",
+                "other_details": [
+                    {"key": "Father Name", "value": "Ali"},
+                    {"key": "father name", "value": "Babu"},
+                ],
+            },
+            format="json",
+        )
+        self.assertError(dup, 400, "VALIDATION_ERROR")
+        self.assertIn("other_details", dup.json()["error"]["details"])
+
+        blank = self.client.post(
+            reverse("lead-list"),
+            {
+                "name": "B",
+                "phone": "9000000011",
+                "other_details": [{"key": "   ", "value": "Ali"}],
+            },
+            format="json",
+        )
+        self.assertError(blank, 400, "VALIDATION_ERROR")
+
+    def test_patch_omitting_other_details_preserves_them_and_sync_updates_atomically(self):
+        lead = make_lead("Mohammed")
+        father = LeadOtherDetail.objects.create(lead=lead, key="Father Name", value="Ali")
+        LeadOtherDetail.objects.create(lead=lead, key="Mother Name", value="Amina")
+
+        # Omitting other_details leaves existing rows untouched.
+        lead.refresh_from_db()
+        res = self.client.patch(
+            reverse("lead-detail", args=[lead.id]),
+            {"location": "Calicut", "updated_at": lead.updated_at.isoformat()},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(len(res.json()["other_details"]), 2)
+
+        # Updating syncs rows (keeps father's id, drops mother, adds guardian) and bumps updated_at.
+        lead.refresh_from_db()
+        stale_updated_at = lead.updated_at.isoformat()
+        res = self.client.patch(
+            reverse("lead-detail", args=[lead.id]),
+            {
+                "updated_at": stale_updated_at,
+                "other_details": [
+                    {"key": "Father name", "value": "Ali K"},
+                    {"key": "Guardian", "value": "Hassan"},
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        rows = res.json()["other_details"]
+        self.assertEqual([(r["key"], r["value"]) for r in rows], [("Father name", "Ali K"), ("Guardian", "Hassan")])
+        self.assertEqual(rows[0]["id"], father.id)
+
+        # Old updated_at is now rejected (409 LEAD_MODIFIED).
+        stale_res = self.client.patch(
+            reverse("lead-detail", args=[lead.id]),
+            {"updated_at": stale_updated_at, "other_details": []},
+            format="json",
+        )
+        self.assertError(stale_res, 409, "LEAD_MODIFIED")
+
+        # Empty list clears all rows.
+        lead.refresh_from_db()
+        clear_res = self.client.patch(
+            reverse("lead-detail", args=[lead.id]),
+            {"updated_at": lead.updated_at.isoformat(), "other_details": []},
+            format="json",
+        )
+        self.assertEqual(clear_res.status_code, 200, clear_res.content)
+        self.assertEqual(clear_res.json()["other_details"], [])
+        self.assertEqual(LeadOtherDetail.objects.filter(lead=lead).count(), 0)
+
+    def test_unknown_field_inside_other_details_item_rejected(self):
+        res = self.client.post(
+            reverse("lead-list"),
+            {
+                "name": "C",
+                "phone": "9000000012",
+                "other_details": [{"key": "Father Name", "value": "Ali", "extra": "nope"}],
+            },
+            format="json",
+        )
+        self.assertError(res, 400, "VALIDATION_ERROR")

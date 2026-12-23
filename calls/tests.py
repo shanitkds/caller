@@ -17,7 +17,7 @@ from core.testing import (
     make_staff,
     pipeline,
 )
-from leads.models import Lead
+from leads.models import Lead, LeadOtherDetail
 
 
 class CallerLookupTests(BaseAPITestCase):
@@ -202,6 +202,62 @@ class CallLifecycleTests(CallFlowMixin, BaseAPITestCase):
         self.assertEqual(CallHistory.objects.get().call_status, "FORM_PENDING")
         lead.refresh_from_db()
         self.assertEqual(lead.location, "")
+
+    def test_other_details_saved_with_new_lead_and_lead_update(self):
+        # New caller with other_details.
+        call_id, _ = self.start(phone="+919000000050")
+        self.end(call_id)
+        res = self.complete(
+            call_id,
+            new_lead={
+                "name": "Salman",
+                "other_details": [{"key": "Father Name", "value": "Kareem"}],
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        lead = Lead.objects.get(normalized_phone="+919000000050")
+        self.assertEqual(
+            list(lead.other_details.values_list("key", "value")),
+            [("Father Name", "Kareem")],
+        )
+
+        # Known customer updated with other_details.
+        call_id2, _ = self.start(phone="+919000000050")
+        self.end(call_id2)
+        res2 = self.complete(
+            call_id2,
+            lead_id=lead.id,
+            lead_update={
+                "updated_at": lead.updated_at.isoformat(),
+                "other_details": [
+                    {"key": "Father Name", "value": "Kareem K"},
+                    {"key": "Mother Name", "value": "Amina"},
+                ],
+            },
+        )
+        self.assertEqual(res2.status_code, 200, res2.content)
+        self.assertEqual(
+            list(lead.other_details.values_list("key", "value")),
+            [("Father Name", "Kareem K"), ("Mother Name", "Amina")],
+        )
+
+        # Duplicate key in lead_update rolls back the call form.
+        call_id3, _ = self.start(phone="+919000000050")
+        self.end(call_id3)
+        lead.refresh_from_db()
+        bad = self.complete(
+            call_id3,
+            lead_id=lead.id,
+            lead_update={
+                "updated_at": lead.updated_at.isoformat(),
+                "other_details": [
+                    {"key": "X", "value": "1"},
+                    {"key": "x", "value": "2"},
+                ],
+            },
+        )
+        self.assertError(bad, 400, "VALIDATION_ERROR")
+        self.assertEqual(CallHistory.objects.get(unique_call_id=call_id3).call_status, "FORM_PENDING")
 
     def test_shared_phone_conflict_rolls_back(self):
         make_lead("Mohammed")
@@ -453,6 +509,7 @@ class CallerDetailsHTTPTests(CallFlowMixin, BaseAPITestCase):
 
     def test_existing_customer_has_full_details(self):
         lead = make_lead(address="Malappuram", location="Kochi", pipeline=pipeline("Webinar"))
+        LeadOtherDetail.objects.create(lead=lead, key="Father Name", value="Abdul Rahman")
         make_call(self.staff, lead, call_result="INTERESTED")
         call_id, _ = self.start()
         body = self.details(call_id).json()
@@ -463,6 +520,10 @@ class CallerDetailsHTTPTests(CallFlowMixin, BaseAPITestCase):
         self.assertEqual(customer["id"], lead.id)
         self.assertEqual(customer["address"], "Malappuram")
         self.assertEqual(customer["pipeline_label"], "Webinar")
+        self.assertEqual(
+            [(d["key"], d["value"]) for d in customer["other_details"]],
+            [("Father Name", "Abdul Rahman")],
+        )
         self.assertIn("created_at", customer)
         self.assertEqual(customer["total_calls"], 2)  # the earlier call and this one
         self.assertEqual(customer["last_call_result"], "INTERESTED")

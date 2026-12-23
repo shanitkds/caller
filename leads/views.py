@@ -19,7 +19,7 @@ from leads.serializers import (
     PipelineSerializer,
     PipelineWriteSerializer,
 )
-from leads.services import filter_leads, leads_for, with_summary
+from leads.services import filter_leads, leads_for, with_other_details, with_summary
 
 
 LEAD_PERMISSIONS = [IsAuthenticated, IsAdminOrStaff, CanAccessLead]
@@ -47,7 +47,7 @@ class LeadListCreateAPIView(BaseAPIView):
         data = dict(serializer.validated_data)
         confirm = data.pop("confirm_shared_phone")
         lead = services.create_customer(data, user=request.user, confirm_shared_phone=confirm)
-        lead = with_summary(leads_for(request.user)).get(pk=lead.pk)
+        lead = with_other_details(with_summary(leads_for(request.user))).get(pk=lead.pk)
         return Response(LeadDetailSerializer(lead).data, status=status.HTTP_201_CREATED)
 
 
@@ -58,7 +58,7 @@ class LeadDetailAPIView(BaseAPIView):
 
     @extend_schema(tags=["leads"], responses=LeadDetailSerializer)
     def get(self, request, pk):
-        lead = self.get_object(with_summary(leads_for(request.user)), pk=pk)
+        lead = self.get_object(with_other_details(with_summary(leads_for(request.user))), pk=pk)
         return Response(LeadDetailSerializer(lead).data)
 
     @extend_schema(tags=["leads"], request=LeadUpdateSerializer, responses=LeadDetailSerializer)
@@ -69,7 +69,7 @@ class LeadDetailAPIView(BaseAPIView):
         data = dict(serializer.validated_data)
         expected = data.pop("updated_at")
         services.update_customer(lead.pk, data, request.user, expected)
-        lead = with_summary(leads_for(request.user)).get(pk=lead.pk)
+        lead = with_other_details(with_summary(leads_for(request.user))).get(pk=lead.pk)
         return Response(LeadDetailSerializer(lead).data)
 
 

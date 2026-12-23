@@ -79,7 +79,7 @@ class IsAdminOrReadOnly(BasePermission):
 
 # Lead fields a STAFF user may change. Everything else is Admin-only, except
 # `pipeline`, which staff may set only while it still has its default value.
-STAFF_EDITABLE_LEAD_FIELDS = frozenset({"name", "address", "location"})
+STAFF_EDITABLE_LEAD_FIELDS = frozenset({"name", "address", "location", "other_details"})
 
 
 # Helper functions

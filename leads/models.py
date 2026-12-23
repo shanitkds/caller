@@ -61,3 +61,29 @@ class Lead(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.normalized_phone})"
+
+
+class LeadOtherDetail(models.Model):
+    """
+    Extra key-value details for a customer (for example "Father Name": "Abdul Rahman").
+    Stored in a separate table so the core Lead table stays lean and keys are
+    unique per customer (ignoring case).
+    """
+
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="other_details")
+    key = models.CharField(max_length=80)
+    value = models.CharField(max_length=500)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["id"]
+        constraints = [
+            models.UniqueConstraint(Lower("key"), "lead", name="lead_other_detail_lead_key_ci_unique"),
+        ]
+        indexes = [
+            models.Index(fields=["lead", "key"], name="lead_other_det_lead_key_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.lead_id} - {self.key}: {self.value}"

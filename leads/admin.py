@@ -1,6 +1,13 @@
 from django.contrib import admin
 
-from leads.models import Lead, Pipeline
+from leads.models import Lead, LeadOtherDetail, Pipeline
+
+
+class LeadOtherDetailInline(admin.TabularInline):
+    model = LeadOtherDetail
+    extra = 0
+    fields = ["key", "value", "created_at", "updated_at"]
+    readonly_fields = ["created_at", "updated_at"]
 
 
 @admin.register(Pipeline)
@@ -17,3 +24,4 @@ class LeadAdmin(admin.ModelAdmin):
     list_select_related = ["pipeline"]
     search_fields = ["name", "normalized_phone", "phone", "location"]
     readonly_fields = ["created_at", "updated_at"]
+    inlines = [LeadOtherDetailInline]
