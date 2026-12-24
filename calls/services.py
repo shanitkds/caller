@@ -142,8 +142,15 @@ ENDED_STATUS = {
     CallOutcome.REJECTED: CallStatus.REJECTED,
 }
 
-# Statuses from which the post-call form may be submitted.
-COMPLETABLE = {CallStatus.FORM_PENDING, CallStatus.DISCONNECTED, CallStatus.MISSED, CallStatus.REJECTED}
+# Statuses from which the post-call form may be submitted (including during the call).
+COMPLETABLE = {
+    CallStatus.RINGING,
+    CallStatus.ANSWERED,
+    CallStatus.FORM_PENDING,
+    CallStatus.DISCONNECTED,
+    CallStatus.MISSED,
+    CallStatus.REJECTED,
+}
 
 
 def _stored_phone(raw):
@@ -227,6 +234,10 @@ def answer_call(call, call_answered_at):
         call.call_answered_at = call_answered_at
         call.call_status = CallStatus.ANSWERED
         call.save(update_fields=["call_answered_at", "call_status", "updated_at"])
+    elif call.call_status == CallStatus.COMPLETED and call.call_answered_at is None and call.call_ended_at is None:
+        # Saved while still ringing: still record when the call was answered.
+        call.call_answered_at = call_answered_at
+        call.save(update_fields=["call_answered_at", "updated_at"])
     # Already answered or later: repeated/late event, nothing to change.
     return call
 
@@ -238,10 +249,18 @@ def end_call(call, call_ended_at, outcome, duration=None, form_required=True):
     sent (most reliable); otherwise from the answer and end times.
     """
     call = _locked(call)
-    if STAGE[call.call_status] >= 2:
+    if call.call_status == CallStatus.COMPLETED:
+        # Saved during the call: record end time, outcome and duration once,
+        # keeping COMPLETED so staff are not asked to fill the form again.
+        if call.call_ended_at is not None:
+            return call
+    elif STAGE[call.call_status] >= 2:
         return call  # already ended: repeated event
 
-    if call.call_status == CallStatus.ANSWERED and outcome != CallOutcome.ANSWERED:
+    was_answered = call.call_status == CallStatus.ANSWERED or (
+        call.call_status == CallStatus.COMPLETED and call.call_answered_at is not None
+    )
+    if was_answered and outcome != CallOutcome.ANSWERED:
         raise InvalidCallTransitionError("An answered call cannot end as missed or rejected.")
 
     if duration is None:
@@ -255,7 +274,8 @@ def end_call(call, call_ended_at, outcome, duration=None, form_required=True):
     call.call_ended_at = call_ended_at
     call.call_outcome = outcome
     call.duration = duration
-    call.call_status = CallStatus.FORM_PENDING if form_required else ENDED_STATUS[outcome]
+    if call.call_status != CallStatus.COMPLETED:
+        call.call_status = CallStatus.FORM_PENDING if form_required else ENDED_STATUS[outcome]
     call.save(update_fields=["call_ended_at", "call_outcome", "duration", "call_status", "updated_at"])
     return call
 
@@ -271,7 +291,7 @@ def complete_call(call, data, user):
     if call.call_status == CallStatus.COMPLETED:
         return call  # retry of a form that was already saved
     if call.call_status not in COMPLETABLE:
-        raise InvalidCallTransitionError("End the call before submitting the post-call form.")
+        raise InvalidCallTransitionError("This call cannot be completed in its current state.")
 
     if data.get("lead") is not None:
         lead = data["lead"]

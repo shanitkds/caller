@@ -158,9 +158,52 @@ class CallLifecycleTests(CallFlowMixin, BaseAPITestCase):
 
     def test_invalid_transitions(self):
         call_id, _ = self.start()
-        self.assertError(self.complete(call_id, new_lead={"name": "X"}), 409, "INVALID_CALL_TRANSITION")
         self.answer(call_id)
         self.assertError(self.end(call_id, outcome="MISSED"), 409, "INVALID_CALL_TRANSITION")
+
+    def test_complete_during_ringing_then_answer_and_end(self):
+        call_id, _ = self.start()
+        response = self.complete(call_id, new_lead={"name": "Mohammed"}, notes="Called during ring")
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual(body["call_status"], "COMPLETED")
+        self.assertIsNone(body["call_ended_at"])
+        self.assertIsNone(body["call_outcome"])
+
+        answered = self.answer(call_id).json()
+        self.assertEqual(answered["call_status"], "COMPLETED")
+        self.assertIsNotNone(answered["call_answered_at"])
+
+        ended = self.end(call_id, outcome="ANSWERED", duration=42).json()
+        self.assertEqual(ended["call_status"], "COMPLETED")
+        self.assertEqual(ended["call_outcome"], "ANSWERED")
+        self.assertEqual(ended["duration"], 42)
+        self.assertIsNotNone(ended["call_ended_at"])
+
+        # Retried end does not overwrite the recorded duration.
+        retried = self.end(call_id, outcome="ANSWERED", duration=99).json()
+        self.assertEqual(retried["duration"], 42)
+
+    def test_complete_during_ringing_then_missed(self):
+        call_id, _ = self.start()
+        self.assertEqual(self.complete(call_id, new_lead={"name": "Mohammed"}).status_code, 200)
+        ended = self.end(call_id, outcome="MISSED").json()
+        self.assertEqual(ended["call_status"], "COMPLETED")
+        self.assertEqual(ended["call_outcome"], "MISSED")
+        self.assertEqual(ended["duration"], 0)
+
+    def test_complete_during_answered_then_end(self):
+        call_id, _ = self.start()
+        self.answer(call_id)
+        response = self.complete(call_id, new_lead={"name": "Fathima"}, notes="Spoke live")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["call_status"], "COMPLETED")
+
+        self.assertError(self.end(call_id, outcome="MISSED"), 409, "INVALID_CALL_TRANSITION")
+        ended = self.end(call_id, outcome="ANSWERED", duration=75).json()
+        self.assertEqual(ended["call_status"], "COMPLETED")
+        self.assertEqual(ended["call_outcome"], "ANSWERED")
+        self.assertEqual(ended["duration"], 75)
 
     def test_complete_validation(self):
         call_id, _ = self.start()
