@@ -132,17 +132,31 @@ def main():
         print("Usage: smoke_test.py <base_url>", file=sys.stderr)
         sys.exit(2)
 
-    base_url = sys.argv[1].rstrip("/")
+    base_url = sys.argv[1].strip().rstrip("/")
     parsed = urllib.parse.urlparse(base_url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        print(f"Invalid base URL: {base_url}", file=sys.stderr)
+        print("Invalid base URL: expected http:// or https:// with a valid hostname.", file=sys.stderr)
+        sys.exit(2)
+    if parsed.username is not None or parsed.password is not None:
+        print("Invalid base URL: credentials/userinfo are not allowed.", file=sys.stderr)
+        sys.exit(2)
+    if parsed.query or parsed.fragment:
+        print("Invalid base URL: query parameters and fragments are not allowed.", file=sys.stderr)
+        sys.exit(2)
+    try:
+        _ = parsed.port
+    except ValueError:
+        print("Invalid base URL: port must be a valid integer.", file=sys.stderr)
         sys.exit(2)
 
+    ws_scheme = "wss" if parsed.scheme == "https" else "ws"
     if parsed.scheme == "http":
         print(
-            "NOTE: Running smoke tests over plain HTTP. "
-            "HTTPS/TLS is still required for full production (and Flutter release builds)."
+            "NOTE: Running smoke tests over plain HTTP (ws:// for WebSocket). "
+            "HTTPS/TLS (wss://) is required for production deployments."
         )
+    else:
+        print(f"Running smoke tests over HTTPS with TLS verification ({ws_scheme}:// for WebSocket): {parsed.netloc}")
 
     # 1. Health endpoint + DB connectivity
     status, body = _http_get(f"{base_url}/api/health/")

@@ -34,9 +34,11 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Validate required secrets and configuration
+        id: validate
         env:
-          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          RAW_SMOKE_TEST_URL: ${{ vars.SMOKE_TEST_URL }}
         run: |
+          set -euo pipefail
           if [ -z "${DEPLOY_DIR:-}" ]; then
             echo "ERROR: Set repository secret SERVER_DEPLOY_PATH (or variable DEPLOY_PATH) to the EC2 repository path." >&2
             exit 1
@@ -45,14 +47,80 @@ jobs:
             echo "ERROR: Invalid commit SHA: ${APPROVED_SHA}" >&2
             exit 1
           fi
-          if [ -z "${SMOKE_TEST_URL:-}" ]; then
-            if [ -z "${SERVER_HOST:-}" ]; then
-              echo "ERROR: Set repository variable SMOKE_TEST_URL (or secret SERVER_HOST) for smoke tests." >&2
-              exit 1
-            fi
-            echo "SMOKE_TEST_URL=http://${SERVER_HOST}" >> "${GITHUB_ENV}"
-            echo "NOTE: SMOKE_TEST_URL variable not set; defaulting to HTTP. Configure HTTPS/TLS once a domain is attached."
+          if ! command -v python3 >/dev/null 2>&1; then
+            echo "ERROR: python3 is required on the self-hosted runner for URL validation and smoke tests." >&2
+            exit 1
           fi
+
+          VALIDATED_URL="$(python3 - <<'PY'
+          import os
+          import sys
+          import urllib.parse
+
+          raw = os.environ.get("RAW_SMOKE_TEST_URL", "")
+          url = raw.strip().rstrip("/")
+          if not url:
+              print(
+                  "ERROR: Repository variable SMOKE_TEST_URL is empty or not visible to this workflow.\n"
+                  "Configure it as a GitHub Repository Variable (Settings -> Secrets and variables -> "
+                  "Actions -> Variables) — not a Secret or Environment variable — with an https:// URL.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if any(ch.isspace() for ch in url):
+              print("ERROR: SMOKE_TEST_URL must not contain internal whitespace.", file=sys.stderr)
+              sys.exit(1)
+
+          parsed = urllib.parse.urlparse(url)
+          if parsed.scheme.lower() != "https":
+              print(
+                  f"ERROR: SMOKE_TEST_URL must start with https:// (got scheme '{parsed.scheme or 'none'}'). "
+                  "Plain HTTP is not allowed because production Nginx redirects HTTP to HTTPS and WebSocket checks require wss://.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if parsed.username is not None or parsed.password is not None:
+              print("ERROR: SMOKE_TEST_URL must not include credentials or userinfo.", file=sys.stderr)
+              sys.exit(1)
+          if parsed.query or parsed.fragment:
+              print("ERROR: SMOKE_TEST_URL must not include query parameters or fragments.", file=sys.stderr)
+              sys.exit(1)
+          if not parsed.hostname:
+              print("ERROR: SMOKE_TEST_URL is missing a valid hostname.", file=sys.stderr)
+              sys.exit(1)
+          try:
+              port = parsed.port
+          except ValueError:
+              print("ERROR: SMOKE_TEST_URL contains an invalid port.", file=sys.stderr)
+              sys.exit(1)
+
+          host_part = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+          netloc = f"{host_part}:{port}" if port is not None else host_part
+          normalized = f"https://{netloc}{parsed.path}".rstrip("/")
+          print(normalized)
+          PY
+          )"
+
+          SAFE_TARGET="$(python3 - "${VALIDATED_URL}" <<'PY'
+          import sys
+          import urllib.parse
+
+          parsed = urllib.parse.urlparse(sys.argv[1])
+          print(parsed.netloc)
+          PY
+          )"
+
+          {
+            echo "smoke_test_url=${VALIDATED_URL}"
+            echo "smoke_test_host=${SAFE_TARGET}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "SMOKE_TEST_URL=${VALIDATED_URL}" >> "${GITHUB_ENV}"
+
+          echo "SMOKE_TEST_URL validated successfully."
+          echo "  Source:           vars.SMOKE_TEST_URL"
+          echo "  HTTP scheme:      https"
+          echo "  WebSocket scheme: wss"
+          echo "  Target host:      ${SAFE_TARGET}"
 
       - name: Validate deployment directory and Docker tooling
         run: |
@@ -69,6 +137,7 @@ jobs:
             echo "ERROR: ${DEPLOY_DIR}/.env not found. Create it on EC2 before deploying." >&2
             exit 1
           fi
+          python3 --version
           docker --version
           docker compose version
           echo "Deployment directory and Docker tooling verified."
@@ -77,20 +146,27 @@ jobs:
         id: deploy
         env:
           TARGET_SHA: ${{ env.APPROVED_SHA }}
+          SMOKE_TEST_URL: ${{ steps.validate.outputs.smoke_test_url }}
         run: |
           set -euo pipefail
           bash scripts/deploy.sh
 
       - name: Write deployment report
         if: always()
+        env:
+          VALIDATED_SMOKE_URL: ${{ steps.validate.outputs.smoke_test_url }}
+          VALIDATED_SMOKE_HOST: ${{ steps.validate.outputs.smoke_test_host }}
         run: |
           {
             echo "## Production Deployment Report"
             echo ""
             echo "- **Commit:** \`${APPROVED_SHA}\`"
+            echo "- **Validation:** \`${{ steps.validate.outcome }}\`"
             echo "- **Outcome:** \`${{ steps.deploy.outcome }}\`"
-            echo "- **Smoke test URL:** \`${SMOKE_TEST_URL}\`"
-            if [[ "${SMOKE_TEST_URL}" == http://* ]]; then
-              echo "- **TLS Notice:** Smoke tests ran over plain HTTP. Configure HTTPS/TLS on Nginx with a domain before real production traffic."
+            if [ -n "${VALIDATED_SMOKE_URL:-}" ]; then
+              echo "- **Smoke test URL:** \`${VALIDATED_SMOKE_URL}\` (HTTPS / WSS)"
+              echo "- **Target host:** \`${VALIDATED_SMOKE_HOST}\`"
+            else
+              echo "- **Smoke test URL:** not validated (failed early before deployment)"
             fi
           } >> "${GITHUB_STEP_SUMMARY}"
